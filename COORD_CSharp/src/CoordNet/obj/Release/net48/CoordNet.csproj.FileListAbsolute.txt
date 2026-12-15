@@ -1,0 +1,10 @@
+D:\Projects\Программы\Lisp\LISP\COORD_CSharp\src\CoordNet\obj\Release\net48\CoordNet.csproj.AssemblyReference.cache
+D:\Projects\Программы\Lisp\LISP\COORD_CSharp\src\CoordNet\obj\Release\net48\CoordNet.GeneratedMSBuildEditorConfig.editorconfig
+D:\Projects\Программы\Lisp\LISP\COORD_CSharp\src\CoordNet\obj\Release\net48\CoordNet.AssemblyInfoInputs.cache
+D:\Projects\Программы\Lisp\LISP\COORD_CSharp\src\CoordNet\obj\Release\net48\CoordNet.AssemblyInfo.cs
+D:\Projects\Программы\Lisp\LISP\COORD_CSharp\src\CoordNet\obj\Release\net48\CoordNet.csproj.CoreCompileInputs.cache
+D:\Projects\Программы\Lisp\LISP\COORD_CSharp\src\CoordNet\obj\Release\net48\CoordNet.sourcelink.json
+D:\Projects\Программы\Lisp\LISP\COORD_CSharp\src\CoordNet\bin\Release\net48\CoordNet.dll
+D:\Projects\Программы\Lisp\LISP\COORD_CSharp\src\CoordNet\bin\Release\net48\CoordNet.pdb
+D:\Projects\Программы\Lisp\LISP\COORD_CSharp\src\CoordNet\obj\Release\net48\CoordNet.dll
+D:\Projects\Программы\Lisp\LISP\COORD_CSharp\src\CoordNet\obj\Release\net48\CoordNet.pdb
