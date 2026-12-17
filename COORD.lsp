@@ -525,7 +525,7 @@
 ;;; Возвращает T, если стиль есть в чертеже, иначе nil.
 ;;; ------------------------------------------------------------
 (defun vl:import-style-from-template (template-path style-name exists-fn style-label hints
-                                       / old-filedia old-cmdecho old-osmode tmpl-block-name s)
+                                       / old-filedia old-cmdecho old-osmode tmpl-block-name s ins-obj)
   (if (apply exists-fn (list style-name))
     T
     (if (not (findfile template-path))
@@ -550,10 +550,23 @@
           (command "_.-PURGE" "_B" tmpl-block-name "_N")
         )
 
-        (command "_.-INSERT" template-path "_S" 1.0 "0,0,0" 0.0)
-        (while (> (getvar "CMDACTIVE") 0) (command ""))
-        (command "_.ERASE" "_L" "")
-        (while (> (getvar "CMDACTIVE") 0) (command ""))
+        (setq ins-obj
+          (vl-catch-all-apply 'vla-InsertBlock
+            (list (vla-get-ModelSpace (vla-get-ActiveDocument (vlax-get-acad-object)))
+                  (vlax-3d-point 0.0 0.0 0.0)
+                  template-path 1.0 1.0 1.0 0.0)))
+        (if (vl-catch-all-error-p ins-obj)
+          (progn
+            (command "_.-INSERT" template-path "_S" 1.0 "0,0,0" 0.0)
+            (while (> (getvar "CMDACTIVE") 0) (command ""))
+            (command "_.ERASE" "_L" "")
+            (while (> (getvar "CMDACTIVE") 0) (command ""))
+          )
+          (vl-catch-all-apply 'entdel (list (vlax-vla-object->ename ins-obj)))
+        )
+        (if (tblsearch "BLOCK" tmpl-block-name)
+          (command "_.-PURGE" "_B" tmpl-block-name "_N")
+        )
 
         (setvar "FILEDIA" old-filedia)
         (setvar "CMDECHO" old-cmdecho)
@@ -1984,41 +1997,81 @@
 ;;;
 ;;; Возвращает: entity name размера / мультивыноски, либо nil.
 ;;; ------------------------------------------------------------
+(defun vl:dim-force-bg-fill (en / ed xd acad rest it out in-ds done)
+  (setq ed    (entget en '("ACAD"))
+        xd    (assoc -3 ed)
+        acad  (if xd (assoc "ACAD" (cdr xd)))
+        out   '()
+        in-ds nil
+        done  nil)
+  (if acad
+    (progn
+      (setq rest (cdr acad))
+      (while rest
+        (setq it (car rest))
+        (cond
+          ((equal it '(1000 . "DSTYLE"))
+           (setq in-ds T
+                 out   (cons it out)
+                 rest  (cdr rest)))
+          ((and in-ds (equal it '(1002 . "}")))
+           (if (not done)
+             (setq out (cons '(1070 . 1) (cons '(1070 . 69) out))
+                   done T))
+           (setq out   (cons it out)
+                 in-ds nil
+                 rest  (cdr rest)))
+          ((and in-ds (= (car it) 1070) (= (cdr it) 69))
+           (setq rest (cddr rest)))
+          ((and in-ds (= (car it) 1070))
+           (setq out  (cons (cadr rest) (cons it out))
+                 rest (cddr rest)))
+          (T
+           (setq out  (cons it out)
+                 rest (cdr rest)))
+        )
+      )
+      (setq out (reverse out))
+    )
+  )
+  (if (not done)
+    (setq out (append out
+                (list '(1000 . "DSTYLE") '(1002 . "{")
+                      '(1070 . 69) '(1070 . 1) '(1002 . "}")))))
+  (if xd (setq ed (vl-remove xd ed)))
+  (entmod (append ed (list (list -3 (cons "ACAD" out)))))
+  (entupd en)
+  en
+)
+
 (defun vl:create-parallel-dim-with-label
        (pt1 pt2 offset-dist txt-height dim-style-name mleader-style-name dim-text-gap
         other-verts-list parallel-search-dist seg-bulge label-prefix
         / acadobj mspace dx dy seg-len perp-x perp-y dim-pt mid-pt base-pt
           near-pt to-near-x to-near-y side-dot
           dim-obj length-str char-count required-width label-ename text-pt vtp
-          ov-str _old-tfill _en _el _c)
-
+          ov-str _old-tfill)
+ 
   (vl-load-com)
   (setq acadobj (vlax-get-acad-object))
   (setq mspace  (vla-get-modelspace (vla-get-activedocument acadobj)))
-
-  ;; --- Вектор сегмента и его длина ---
+ 
   (setq dx (- (car pt2) (car pt1)))
   (setq dy (- (cadr pt2) (cadr pt1)))
   (setq seg-len (sqrt (+ (* dx dx) (* dy dy))))
-
+ 
   (if (< seg-len 1e-9)
     nil
     (progn
-      ;; --- Перпендикуляр к сегменту ---
       (setq perp-x (/ (- dy) seg-len)
             perp-y (/ dx seg-len))
-
+ 
       (setq mid-pt
         (list (/ (+ (car pt1) (car pt2)) 2.0)
               (/ (+ (cadr pt1) (cadr pt2)) 2.0)
               0.0)
       )
-
-      ;; --- Дуговой сегмент: базовая точка = середина дуги ---
-      ;; bulge b = tan(угол/4); стрела прогиба h = b * хорда / 2.
-      ;; Положительный bulge — дуга по часовой, т.е. СПРАВА от
-      ;; направления pt1->pt2 (правый нормаль = (dy, -dx)). Итого:
-      ;;   arc_mid = mid + (dy, -dx) * b / 2
+ 
       (setq base-pt mid-pt)
       (if (and seg-bulge (/= seg-bulge 0.0))
         (setq base-pt
@@ -2027,9 +2080,7 @@
                 0.0)
         )
       )
-
-      ;; --- Выбор стороны размера (как в COORD(21)) ---
-      ;; Уход от соседних вершин; иначе предпочитаем вниз (под ПЛ).
+ 
       (setq near-pt
         (vl:nearest-pt-on-verts-list mid-pt other-verts-list parallel-search-dist)
       )
@@ -2048,9 +2099,7 @@
                 perp-y (- perp-y))
         )
       )
-
-      ;; Размерная линия через базовую точку (для дуги — через середину
-      ;; дуги) с реальным отступом (в ПРИВЯЗКЕ = 0.0)
+ 
       (setq dim-pt
         (list
           (+ (car base-pt)  (* perp-x offset-dist))
@@ -2058,15 +2107,9 @@
           0.0
         )
       )
-
-      ;; --- Создание размера ---
-      ;; Как в COORD(11).lsp: самый обычный параллельный размер через
-      ;; ActiveX, без команд (DIMALIGNED) и без манипуляций DIMSTYLE.
-      ;; Грип в центре, текст перемещается свободно.
-      ;; PRV: DIMTAD не трогаем; CCL: текст под линией (DIMTAD=4), как COORD(21).
+ 
       (if (not *VL:DIM-ON-LINE*) (setvar "DIMTAD" 4))
-
-      ;; PRV: DIMTFILL=1 → заливка текста «Фон» уже при создании
+ 
       (setq _old-tfill nil)
       (if *VL:DIM-ON-LINE*
         (progn
@@ -2074,7 +2117,7 @@
           (setvar "DIMTFILL" 1)
         )
       )
-
+ 
       (setq dim-obj
         (vl-catch-all-apply
           'vla-AddDimAligned
@@ -2084,11 +2127,11 @@
                 (vlax-3d-point dim-pt))
         )
       )
-
+ 
       (if _old-tfill
         (setvar "DIMTFILL" _old-tfill)
       )
-
+ 
       (if (or (null dim-obj) (vl-catch-all-error-p dim-obj))
         (progn
           (princ "\n  ОШИБКА: не удалось создать параллельный размер.")
@@ -2099,34 +2142,9 @@
             (vl-catch-all-apply '(lambda () (vla-put-StyleName dim-obj dim-style-name)))
           )
           (if (not *VL:DIM-ON-LINE*) (vl:dim-clear-affixes dim-obj))
-
+ 
           (if *VL:DIM-ON-LINE*
-            ;; ПРИВЯЗКА: текст по центру; заливка = Фон
-            ;; (стиль сбрасывает заливку — ставим ПОСЛЕ StyleName через DIMOVERRIDE)
-            (progn
-              (vl-catch-all-apply '(lambda () (vla-put-VerticalTextPosition dim-obj 0)))
-              (vl-catch-all-apply '(lambda () (vla-put-TextFill dim-obj :vlax-true)))
-              (setq _en (vlax-vla-object->ename dim-obj))
-              ;; DIMTFILL=1 → в свойствах «Цвет заливки» = Фон
-              (vl-cmdf "_.DIMOVERRIDE" "DIMTFILL" "1" _en "")
-              (setq _el (entget _en))
-              (setq _el
-                (if (assoc 69 _el)
-                  (subst (cons 69 1) (assoc 69 _el) _el)
-                  (append _el '((69 . 1)))
-                )
-              )
-              (foreach _c '(258 63)
-                (if (assoc _c _el)
-                  (setq _el (vl-remove (assoc _c _el) _el))
-                )
-              )
-              (entmod _el)
-              (entupd _en)
-              (vl-catch-all-apply 'vla-Update (list dim-obj))
-            )
-            ;; CCL / COORD: как в COORD(21) — всегда VTP=4 (текст под линией),
-            ;; text-pt чуть снаружи dim-pt, DIMTEDIT. Грип над текстом.
+            (vl-catch-all-apply '(lambda () (vla-put-VerticalTextPosition dim-obj 0)))
             (progn
               (vl-catch-all-apply '(lambda () (vla-put-VerticalTextPosition dim-obj 4)))
               (setq text-pt
@@ -2140,15 +2158,12 @@
               (vl-catch-all-apply 'vla-Update (list dim-obj))
             )
           )
-
-          ;; --- Оценка ширины текста ---
+ 
           (setq length-str     (vl:fmt-length seg-len))
           (setq char-count     (strlen length-str))
-          (setq required-width (* char-count txt-height 1.2))  ; короткие → выноска
-
+          (setq required-width (* char-count txt-height 1.2))
+ 
           (if (vl:seg-use-dim-p seg-len)
-            ;; --- Длинный сегмент ---
-            ;; Префикс L=/L- через TextPrefix, значение всегда через <>
             (progn
               (vl-catch-all-apply 'vla-put-TextPrefix
                 (list dim-obj
@@ -2157,30 +2172,8 @@
                         "")))
               (vl-catch-all-apply 'vla-put-TextSuffix (list dim-obj ""))
               (vl-catch-all-apply 'vla-put-TextOverride (list dim-obj "<>"))
-              ;; PRV: ещё раз зафиксировать заливку «Фон» после всех put
-              (if *VL:DIM-ON-LINE*
-                (progn
-                  (setq _en (vlax-vla-object->ename dim-obj))
-                  (vl-cmdf "_.DIMOVERRIDE" "DIMTFILL" "1" _en "")
-                  (setq _el (entget _en))
-                  (setq _el
-                    (if (assoc 69 _el)
-                      (subst (cons 69 1) (assoc 69 _el) _el)
-                      (append _el '((69 . 1)))
-                    )
-                  )
-                  (foreach _c '(258 63)
-                    (if (assoc _c _el)
-                      (setq _el (vl-remove (assoc _c _el) _el))
-                    )
-                  )
-                  (entmod _el)
-                  (entupd _en)
-                )
-              )
               (setq label-ename (vlax-vla-object->ename dim-obj))
             )
-            ;; --- Короткий сегмент: вынос (текст статичный, с префиксом если есть) ---
             (progn
               (vl-catch-all-apply 'vla-put-TextOverride (list dim-obj " "))
               (setq label-ename
@@ -2213,6 +2206,11 @@
               )
             )
           )
+ 
+          (if *VL:DIM-ON-LINE*
+            (vl-catch-all-apply 'vl:dim-force-bg-fill
+              (list (vlax-vla-object->ename dim-obj))))
+ 
           label-ename
         )
       )
@@ -2282,77 +2280,117 @@
   mind
 )
 
-(defun vl:mline-near-segment-p (pt1 pt2 search-dist
-                                 / ss-ml k ml-en ml-verts found mid-seg
-                                   seg-dx seg-dy seg-len
-                                   i va vb ml-dx ml-dy ml-seg-len
-                                   d dotp len-tol d1 d2)
-  (setq found nil)
-  (setq mid-seg (list (/ (+ (car pt1) (car pt2)) 2.0)
-                       (/ (+ (cadr pt1) (cadr pt2)) 2.0)
-                       0.0))
-  (setq seg-dx (- (car pt2) (car pt1)))
-  (setq seg-dy (- (cadr pt2) (cadr pt1)))
-  (setq seg-len (sqrt (+ (* seg-dx seg-dx) (* seg-dy seg-dy))))
-  ;; допуск длины: не меньше 0.5 и не меньше 5% длины сегмента
-  (setq len-tol (max 0.5 (* 0.05 seg-len)))
-  (if (and *VL:MLINE-LEN-TOL* (> *VL:MLINE-LEN-TOL* len-tol))
-    (setq len-tol *VL:MLINE-LEN-TOL*)
-  )
+(if (not (boundp '*VL:MLINE-DIST*))  (setq *VL:MLINE-DIST* 3.0))
+(if (not (boundp '*VL:MLINE-COVER*)) (setq *VL:MLINE-COVER* 0.7))
+(if (not (boundp '*VL:MLINE-COS*))   (setq *VL:MLINE-COS* 0.998))
+(if (not (boundp '*VL:MLINE-SAME-LAYER*)) (setq *VL:MLINE-SAME-LAYER* T))
+(if (not (boundp '*VL:MLINE-CACHE-OK*)) (setq *VL:MLINE-CACHE-OK* nil))
+(if (not (boundp '*VL:MLINE-CACHE*)) (setq *VL:MLINE-CACHE* nil))
 
-  (setq ss-ml (ssget "_X" '((0 . "MLINE"))))
-  (if (and ss-ml (> seg-len 1e-9))
+(defun vl:layer-visible-p (lay / rec)
+  (setq rec (tblsearch "LAYER" lay))
+  (and rec
+       (or (null (assoc 62 rec)) (>= (cdr (assoc 62 rec)) 0))
+       (= 0 (logand 1 (cdr (assoc 70 rec)))))
+)
+
+(defun vl:mline-cache-reset ()
+  (setq *VL:MLINE-CACHE-OK* nil *VL:MLINE-CACHE* nil)
+)
+
+(defun vl:mline-cache-get (/ ss k en ed verts res)
+  (if (not *VL:MLINE-CACHE-OK*)
     (progn
-      (setq k 0)
-      (while (and (not found) (< k (sslength ss-ml)))
-        (setq ml-en (ssname ss-ml k))
-        (setq ml-verts (vl:mline-verts ml-en))
-        (if (>= (length ml-verts) 2)
-          (progn
-            (setq i 0)
-            (while (and (not found) (< i (1- (length ml-verts))))
-              (setq va (nth i ml-verts)
-                    vb (nth (1+ i) ml-verts)
-                    ml-dx (- (car vb) (car va))
-                    ml-dy (- (cadr vb) (cadr va))
-                    ml-seg-len (distance va vb))
-              (if (> ml-seg-len 1e-9)
-                (progn
-                  (setq d (vl:dist-pt-poly-2d mid-seg (list va vb)))
-                  (setq dotp
-                    (/ (abs (+ (* seg-dx ml-dx) (* seg-dy ml-dy)))
-                       (* seg-len ml-seg-len)))
-                  ;; MLINE часто идёт параллельно с смещением — не требуем
-                  ;; точного совпадения концов с вершинами полилинии.
-                  ;; Достаточно: близко к сегменту, почти параллельно, сходная длина,
-                  ;; оба конца недалеко от полилинии (если она задана).
-                  (setq d1 -1.0 d2 -1.0)
-                  (if *VL:CUR-POLY-ENAME*
-                    (progn
-                      (setq d1 (vl:dist-to-curve va *VL:CUR-POLY-ENAME*))
-                      (setq d2 (vl:dist-to-curve vb *VL:CUR-POLY-ENAME*))
-                    )
-                  )
-                  (if (and (<= d search-dist)
-                           (>= dotp 0.85)
-                           (<= (abs (- seg-len ml-seg-len)) len-tol)
-                           (or (null *VL:CUR-POLY-ENAME*)
-                               (and (>= d1 0.0) (>= d2 0.0)
-                                    (<= d1 (max search-dist 2.0))
-                                    (<= d2 (max search-dist 2.0)))))
-                    (setq found T)
-                  )
+      (setq res '())
+      (if (setq ss (ssget "_X" '((0 . "MLINE") (410 . "Model"))))
+        (progn
+          (setq k 0)
+          (repeat (sslength ss)
+            (setq en (ssname ss k))
+            (setq ed (entget en))
+            (if (vl:layer-visible-p (cdr (assoc 8 ed)))
+              (progn
+                (setq verts (vl:mline-verts en))
+                (if (and (>= (length verts) 2)
+                         (= 2 (logand 2 (fix (cond ((cdr (assoc 71 ed))) (T 0))))))
+                  (setq verts (append verts (list (car verts))))
+                )
+                (if (>= (length verts) 2)
+                  (setq res (cons (list (cdr (assoc 8 ed)) verts) res))
                 )
               )
-              (setq i (1+ i))
             )
+            (setq k (1+ k))
           )
         )
-        (setq k (1+ k))
       )
+      (setq *VL:MLINE-CACHE* res
+            *VL:MLINE-CACHE-OK* T)
     )
   )
-  found
+  *VL:MLINE-CACHE*
+)
+
+(defun vl:mline-near-segment-p (pt1 pt2 search-dist
+                                 / seg-len ux uy verts i va vb mlen item poly-lay
+                                   ta tb da db ivs s e cover cur-s cur-e iv)
+  (setq seg-len (sqrt (+ (expt (- (car pt2) (car pt1)) 2)
+                         (expt (- (cadr pt2) (cadr pt1)) 2))))
+  (if (< seg-len 1e-9)
+    nil
+    (progn
+      (setq ux (/ (- (car pt2) (car pt1)) seg-len)
+            uy (/ (- (cadr pt2) (cadr pt1)) seg-len)
+            ivs '()
+            poly-lay (if (and *VL:MLINE-SAME-LAYER* *VL:CUR-POLY-ENAME* (entget *VL:CUR-POLY-ENAME*))
+                       (strcase (cdr (assoc 8 (entget *VL:CUR-POLY-ENAME*))))
+                       nil))
+      (foreach item (vl:mline-cache-get)
+        (setq verts (cadr item) i 0)
+        (repeat (if (or (null poly-lay) (= (strcase (car item)) poly-lay))
+                  (1- (length verts))
+                  0)
+          (setq va (nth i verts)
+                vb (nth (1+ i) verts)
+                mlen (sqrt (+ (expt (- (car vb) (car va)) 2)
+                              (expt (- (cadr vb) (cadr va)) 2))))
+          (if (> mlen 1e-9)
+            (progn
+              (setq ta (+ (* (- (car va) (car pt1)) ux) (* (- (cadr va) (cadr pt1)) uy))
+                    tb (+ (* (- (car vb) (car pt1)) ux) (* (- (cadr vb) (cadr pt1)) uy))
+                    da (abs (- (* (- (cadr va) (cadr pt1)) ux) (* (- (car va) (car pt1)) uy)))
+                    db (abs (- (* (- (cadr vb) (cadr pt1)) ux) (* (- (car vb) (car pt1)) uy))))
+              (if (and (>= (/ (abs (- tb ta)) mlen) *VL:MLINE-COS*)
+                       (<= da search-dist)
+                       (<= db search-dist))
+                (progn
+                  (setq s (max 0.0 (min ta tb))
+                        e (min seg-len (max ta tb)))
+                  (if (> e s) (setq ivs (cons (list s e) ivs)))
+                )
+              )
+            )
+          )
+          (setq i (1+ i))
+        )
+      )
+      (setq ivs (vl-sort ivs '(lambda (x y) (< (car x) (car y))))
+            cover 0.0
+            cur-s nil
+            cur-e nil)
+      (foreach iv ivs
+        (cond
+          ((null cur-e) (setq cur-s (car iv) cur-e (cadr iv)))
+          ((<= (car iv) cur-e) (setq cur-e (max cur-e (cadr iv))))
+          (T (setq cover (+ cover (- cur-e cur-s))
+                   cur-s (car iv)
+                   cur-e (cadr iv)))
+        )
+      )
+      (if cur-e (setq cover (+ cover (- cur-e cur-s))))
+      (>= cover (* *VL:MLINE-COVER* seg-len))
+    )
+  )
 )
 
 ;;; ------------------------------------------------------------
@@ -3507,6 +3545,7 @@
   (vl-load-com)
  
   (vl:reset-placement-index)
+  (vl:mline-cache-reset)
   (setq *VL:DIM-ON-LINE* priv)
 
   (setq mleader-style-name "Координаты")
@@ -3889,7 +3928,7 @@
                            (vl:mline-near-segment-p
                              (nth seg-idx vertices)
                              (nth (1+ seg-idx) vertices)
-                             3.0))
+                             *VL:MLINE-DIST*))
                     mline-prefix
                     nil
                   )
@@ -3917,7 +3956,7 @@
                              (vl:mline-near-segment-p
                                (last vertices)
                                (car vertices)
-                               5.0))
+                               *VL:MLINE-DIST*))
                       mline-prefix
                       nil
                     )
@@ -3996,6 +4035,7 @@
   (if (and en (member (cdr (assoc 0 (entget en))) '("LWPOLYLINE" "POLYLINE")))
     (progn
       (setq *VL:CUR-POLY-ENAME* en)
+      (vl:mline-cache-reset)
       (setq vs     (vl:get-polyline-vertices en)
             closed (vl:polyline-closed-p en)
             n      (length vs))
@@ -4007,7 +4047,7 @@
         (princ (strcat "\n" (itoa i)
                        ": L=" (rtos (distance a b) 2 2)
                        "  подавлен MLINE: "
-                       (if (vl:mline-near-segment-p a b (if (and closed (= i (1- n))) 5.0 2.0))
+                       (if (vl:mline-near-segment-p a b *VL:MLINE-DIST*)
                          "ДА" "нет")
                        "  тип: "
                        (if (vl:seg-use-dim-p (distance a b)) "размер" "выноска")))
@@ -4100,227 +4140,21 @@
 )
 
 
-(vl-load-com)
- 
-(defun vl:dim-force-bg-fill (en / ed xd acad rest it out in-ds done)
-  (setq ed    (entget en '("ACAD"))
-        xd    (assoc -3 ed)
-        acad  (if xd (assoc "ACAD" (cdr xd)))
-        out   '()
-        in-ds nil
-        done  nil)
-  (if acad
+
+(defun c:CLEANTEMPLATE (/ bname ss n)
+  (setq bname (vl-filename-base *VL:TEMPLATE-PATH*))
+  (setq n 0)
+  (if (setq ss (ssget "_X" (list '(0 . "INSERT") (cons 2 bname))))
     (progn
-      (setq rest (cdr acad))
-      (while rest
-        (setq it (car rest))
-        (cond
-          ((equal it '(1000 . "DSTYLE"))
-           (setq in-ds T
-                 out   (cons it out)
-                 rest  (cdr rest)))
-          ((and in-ds (equal it '(1002 . "}")))
-           (if (not done)
-             (setq out (cons '(1070 . 1) (cons '(1070 . 69) out))
-                   done T))
-           (setq out   (cons it out)
-                 in-ds nil
-                 rest  (cdr rest)))
-          ((and in-ds (= (car it) 1070) (= (cdr it) 69))
-           (setq rest (cddr rest)))
-          ((and in-ds (= (car it) 1070))
-           (setq out  (cons (cadr rest) (cons it out))
-                 rest (cddr rest)))
-          (T
-           (setq out  (cons it out)
-                 rest (cdr rest)))
-        )
-      )
-      (setq out (reverse out))
-    )
-  )
-  (if (not done)
-    (setq out (append out
-                (list '(1000 . "DSTYLE") '(1002 . "{")
-                      '(1070 . 69) '(1070 . 1) '(1002 . "}")))))
-  (if xd (setq ed (vl-remove xd ed)))
-  (entmod (append ed (list (list -3 (cons "ACAD" out)))))
-  (entupd en)
-  en
-)
- 
-(defun vl:create-parallel-dim-with-label
-       (pt1 pt2 offset-dist txt-height dim-style-name mleader-style-name dim-text-gap
-        other-verts-list parallel-search-dist seg-bulge label-prefix
-        / acadobj mspace dx dy seg-len perp-x perp-y dim-pt mid-pt base-pt
-          near-pt to-near-x to-near-y side-dot
-          dim-obj length-str char-count required-width label-ename text-pt vtp
-          ov-str _old-tfill)
- 
-  (vl-load-com)
-  (setq acadobj (vlax-get-acad-object))
-  (setq mspace  (vla-get-modelspace (vla-get-activedocument acadobj)))
- 
-  (setq dx (- (car pt2) (car pt1)))
-  (setq dy (- (cadr pt2) (cadr pt1)))
-  (setq seg-len (sqrt (+ (* dx dx) (* dy dy))))
- 
-  (if (< seg-len 1e-9)
-    nil
-    (progn
-      (setq perp-x (/ (- dy) seg-len)
-            perp-y (/ dx seg-len))
- 
-      (setq mid-pt
-        (list (/ (+ (car pt1) (car pt2)) 2.0)
-              (/ (+ (cadr pt1) (cadr pt2)) 2.0)
-              0.0)
-      )
- 
-      (setq base-pt mid-pt)
-      (if (and seg-bulge (/= seg-bulge 0.0))
-        (setq base-pt
-          (list (+ (car mid-pt)  (* dy seg-bulge 0.5))
-                (- (cadr mid-pt) (* dx seg-bulge 0.5))
-                0.0)
-        )
-      )
- 
-      (setq near-pt
-        (vl:nearest-pt-on-verts-list mid-pt other-verts-list parallel-search-dist)
-      )
-      (if near-pt
-        (progn
-          (setq to-near-x (- (car near-pt) (car mid-pt)))
-          (setq to-near-y (- (cadr near-pt) (cadr mid-pt)))
-          (setq side-dot (+ (* to-near-x perp-x) (* to-near-y perp-y)))
-          (if (> side-dot 0.0)
-            (setq perp-x (- perp-x)
-                  perp-y (- perp-y))
-          )
-        )
-        (if (> perp-y 0.0)
-          (setq perp-x (- perp-x)
-                perp-y (- perp-y))
-        )
-      )
- 
-      (setq dim-pt
-        (list
-          (+ (car base-pt)  (* perp-x offset-dist))
-          (+ (cadr base-pt) (* perp-y offset-dist))
-          0.0
-        )
-      )
- 
-      (if (not *VL:DIM-ON-LINE*) (setvar "DIMTAD" 4))
- 
-      (setq _old-tfill nil)
-      (if *VL:DIM-ON-LINE*
-        (progn
-          (setq _old-tfill (getvar "DIMTFILL"))
-          (setvar "DIMTFILL" 1)
-        )
-      )
- 
-      (setq dim-obj
-        (vl-catch-all-apply
-          'vla-AddDimAligned
-          (list mspace
-                (vlax-3d-point pt1)
-                (vlax-3d-point pt2)
-                (vlax-3d-point dim-pt))
-        )
-      )
- 
-      (if _old-tfill
-        (setvar "DIMTFILL" _old-tfill)
-      )
- 
-      (if (or (null dim-obj) (vl-catch-all-error-p dim-obj))
-        (progn
-          (princ "\n  ОШИБКА: не удалось создать параллельный размер.")
-          nil
-        )
-        (progn
-          (if dim-style-name
-            (vl-catch-all-apply '(lambda () (vla-put-StyleName dim-obj dim-style-name)))
-          )
-          (if (not *VL:DIM-ON-LINE*) (vl:dim-clear-affixes dim-obj))
- 
-          (if *VL:DIM-ON-LINE*
-            (vl-catch-all-apply '(lambda () (vla-put-VerticalTextPosition dim-obj 0)))
-            (progn
-              (vl-catch-all-apply '(lambda () (vla-put-VerticalTextPosition dim-obj 4)))
-              (setq text-pt
-                (list (+ (car dim-pt)  (* perp-x (* txt-height 0.35)))
-                      (+ (cadr dim-pt) (* perp-y (* txt-height 0.35)))
-                      0.0))
-              (vl-catch-all-apply
-                '(lambda () (vla-put-TextPosition dim-obj (vlax-3d-point text-pt)))
-              )
-              (vl-catch-all-apply 'vl:dimtedit-to (list dim-obj text-pt))
-              (vl-catch-all-apply 'vla-Update (list dim-obj))
-            )
-          )
- 
-          (setq length-str     (vl:fmt-length seg-len))
-          (setq char-count     (strlen length-str))
-          (setq required-width (* char-count txt-height 1.2))
- 
-          (if (vl:seg-use-dim-p seg-len)
-            (progn
-              (vl-catch-all-apply 'vla-put-TextPrefix
-                (list dim-obj
-                      (if (and label-prefix (/= label-prefix ""))
-                        label-prefix
-                        "")))
-              (vl-catch-all-apply 'vla-put-TextSuffix (list dim-obj ""))
-              (vl-catch-all-apply 'vla-put-TextOverride (list dim-obj "<>"))
-              (setq label-ename (vlax-vla-object->ename dim-obj))
-            )
-            (progn
-              (vl-catch-all-apply 'vla-put-TextOverride (list dim-obj " "))
-              (setq label-ename
-                (vl:create-mleader
-                  base-pt
-                  (list (car base-pt) (+ (cadr base-pt) (* txt-height 2.0)) 0.0)
-                  (list (+ (car base-pt) (* txt-height 2.0))
-                        (+ (cadr base-pt) (* txt-height 2.0)) 0.0)
-                  (if (and label-prefix (/= label-prefix ""))
-                    (strcat label-prefix length-str)
-                    length-str
-                  )
-                  mleader-style-name
-                  0.5
-                  txt-height
-                )
-              )
-              (if label-ename
-                (progn
-                  (vl-catch-all-apply '(lambda () (vla-put-ArrowheadType (vlax-ename->vla-object label-ename) 19)))
-                  (vl-catch-all-apply '(lambda () (vla-put-ArrowheadSize (vlax-ename->vla-object label-ename) 0.0)))
-                  (vl-catch-all-apply '(lambda () (vla-put-LeaderLineWeight (vlax-ename->vla-object label-ename) -1)))
-                  (vl-catch-all-apply '(lambda () (vla-put-Lineweight (vlax-ename->vla-object label-ename) -1)))
-                  (vl-catch-all-apply '(lambda () (vla-put-TextStyleName (vlax-ename->vla-object label-ename) "Д-431")))
-                  (vl-catch-all-apply '(lambda () (vla-put-TextLeftAttachmentType (vlax-ename->vla-object label-ename) 3)))
-                  (vl-catch-all-apply '(lambda () (vla-put-TextRightAttachmentType (vlax-ename->vla-object label-ename) 3)))
-                  (vl-catch-all-apply '(lambda () (vla-put-LandingGap (vlax-ename->vla-object label-ename) 0.0)))
-                  (vl:refresh-mleader-mask label-ename)
-                )
-              )
-            )
-          )
- 
-          (if *VL:DIM-ON-LINE*
-            (vl-catch-all-apply 'vl:dim-force-bg-fill
-              (list (vlax-vla-object->ename dim-obj))))
- 
-          label-ename
-        )
+      (repeat (sslength ss)
+        (entdel (ssname ss n))
+        (setq n (1+ n))
       )
     )
   )
+  (command "_.-PURGE" "_B" bname "_N")
+  (princ (strcat "\n  Удалено вставок шаблона: " (itoa n)))
+  (princ)
 )
 
 (princ "\nCOORD.lsp загружен. Команды: CCL / КООРД, PRV / ПРИВЯЗКА, CCV / ВЕРШИНЫ.")
